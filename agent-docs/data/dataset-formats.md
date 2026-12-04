@@ -40,16 +40,33 @@ corpus test split comes from the sources that ship one, and only a corpus where 
 to a placeholder cut from its own train rows (set `test_size` to carve a held-out split from every
 source instead).
 
-`_normalize_dataset_schema` (`halo/data/sources/corpus.py`) keeps the intersection over train and
-test together: a column missing from any dataset, or whose feature type differs across them, is
-dropped, with no fixed allowlist.
+Before the ratios apply, the entries agree on the type of each column every train and test split holds,
+and of each declared render column (`_agree_column_types`, `halo/data/sources/corpus.py`). Where the
+splits type such a column differently, the ones off the common type are rewritten under it by a cached
+coordinated map. Every value reads back unchanged, and a `Json` value an entry already holds keeps its
+stored text. A corpus whose entries already agree is not rewritten and keeps its cache files.
+
+A key inside such a column that is null in every row of one entry (Arrow's `null` type) takes the other
+entries' type. Dicts whose keys differ from one entry to another become `Json`, as the JSON loader types
+them within one file ([Dataset maps](#dataset-maps)), and so does any place where one entry already holds
+`Json`. So a file where only some turns carry `thinking` (`List(Json)`) joins a file whose turns never
+do, and each message keeps only its own keys.
+
+No common type exists where a `Json` join would hold a value whose JSON text does not read back as
+itself, or between two different types such as a string and a list, or an integer and a float. Floats are
+such values, since `datasets` reads the text `0.3` back as `0.30000000000000004`, and so are bytes,
+dates, images and class labels. Such a column stays as each entry types it, as does a whole column that
+one entry holds only as nulls while the other entries agree on its type.
+
+`_normalize_dataset_schema` then keeps the intersection over train and test together: a column missing
+from any dataset, or still typed differently across them, is dropped, with no fixed allowlist.
 
 The declared render columns are the exception. A declared `conversation_field` must be in every
 entry: a source without it raises, naming that source. `tools_field` and `reasoning_effort_field` may be
-missing from some entries, or held as nulls only (Arrow's `null` type), which get a null-filled column of
-the carrying entry's type, so a mixed corpus keeps its tools and levels. A declared column typed differently
-across the datasets (two entries, or one entry's train and test) raises as a type mismatch naming them, rather
-than rendering the whole corpus without it.
+missing from some entries, or held as nulls only, which get a null-filled column of the carrying entry's
+type, so a mixed corpus keeps its tools and levels. A declared column with no common type across the
+datasets (two entries, or one entry's train and test) raises as a type mismatch naming them, rather than
+rendering the whole corpus without it.
 
 The rows a ratio keeps are drawn without replacement from `numpy.random.default_rng(seed)` (PCG64),
 with seed `42`, `+1` for the `test` split and stepped per list entry, so every rank selects the same rows
@@ -172,21 +189,88 @@ A run declares images in any one of three ways:
 
 The preference scripts have no `conversation_field`, so DPO declares by column only.
 
-The embedded-parts declaration is read from the column's Arrow schema, where the parts struct is typed over the whole split. An image payload field (`image`, `path`, `base64` or `url`), or a `datasets.Image` feature under any name, therefore declares the run no matter which rows carry images. A conversation column stored as JSON strings has no struct to read and falls back to a probe of each split's first row.
+The embedded-parts declaration is read from the column's Arrow schema where the parts are a struct, typed over the whole split. An image payload field (`image`, `path`, `base64` or `url`), or a `datasets.Image` feature under any name, therefore declares the run no matter which rows carry images.
 
-The verdict is agreed across ranks, and any rank that declares images decides it. On a pre-sharded corpus every rank probes a disjoint slice: its own first row, and the Arrow schema `datasets` inferred for its own shard set. A split verdict would pair one arm's barrier against the other's store wait, so the probe runs one collective per call whatever the answer.
+Where the type leaves it open, every row the split shows is read, in any order, up to the first image part. That covers a parts struct with a `type` field and no payload field, whose `{"type": "image"}` placeholders can sit on any row. It also covers a conversation stored as JSON text: a string column, or a `datasets.Json` leaf where the conversation, a message, its content, a part or a part's `type` sits. `datasets` loads a JSONL file whose parts or messages differ in keys as `Json`.
+
+Arrow kernels pick the rows that can hold an image part, and `conversation_carries_images` decides each row they pick, so a pattern match alone never declares a run. Over 1M conversations with no image, 1.25 GB stored as `List(Json)` or as a string column, the scan takes 0.8 to 1.3 s on one core of a Xeon Platinum 8559C. Text with more JSON syntax per byte sits at the top of that range.
+
+The verdict is agreed across ranks, and any rank that declares images decides it. On a pre-sharded corpus every rank probes a disjoint slice: its own rows, and the Arrow schema `datasets` inferred for its own shard set. A split verdict would pair one arm's barrier against the other's store wait, so the probe runs one collective per call whatever the answer.
 
 The checkpoint half is `is_vlm_model` (`halo/models/introspection/modality.py`), judged on the config that `probe_checkpoint` reads once on every rank at the pinned revision. A checkpoint is multimodal with a `model_type` registered under `AutoModelForImageTextToText` whose mapped class does not end in `ForCausalLM` (mistral4 and fuyu are registered there but decode text), or a config carrying a `vision_config`. This covers natively-multimodal models (Qwen3.5/3.6, Gemma3/4, Mistral3) with no name list. A config transformers knows decides both ways: a `model_type` present in `CONFIG_MAPPING` that matches neither test is text-only, and the name is never consulted.
 
 The name decides only when the config cannot load (offline, or a raw weights dir without `config.json`) or its `model_type` is unregistered (remote code). It is matched against substring hints: `-vl`, `vl-`, `vl2`, `llava`, `vision`, `pixtral`, `molmo`, `idefics`, `paligemma`, `cogvlm`, `minicpm-v`, `qwen3.5-` and `qwen3.6-`. The hints match mid-word (a path containing `revision` reads as a VLM), so pass an explicit config where the path is uncontrolled.
-
-For a JSON-string conversation column, the first-row fallback cannot see a mixed dataset whose probed rows are text-only: that run resolves to the text path and then fails loud at the first image row.
 
 Every text renderer refuses a conversation carrying an image part (`reject_image_content`): SFT, preference prep (DPO/SMPO), Bradley-Terry reward prep, the GRPO generation-prompt renderer, generation eval, offline GRPO's templater and classification. Expanding the part into placeholder tokens with no pixels behind them would train vision placeholders as text in silence. The escape is an image column on the dataset, or offline `--is_vlm` preprocessing. A text checkpoint refuses image data of any declaration rather than drop it.
 
 The VLM path refuses an image part with no payload, and every path refuses video, audio and `image_url` parts, which no collator hands a processor. The text renderers refuse any other non-text part too (`input_image`, `input_text`): by template it renders as a placeholder with no data behind it, or vanishes with no error. A `thinking` part passes, as the Mistral Small 4 and Command A+ templates write it as their reasoning block.
 
 Limitations: packing and padding-free training are not supported on the VLM path (images cannot be packed). Offline pre-processing uses `--is_vlm`, which the Qwen and Gemma 4 processors' image rows do not fit, so those train through this runtime path; see [SFT pre-processing](dataset-preparation.md).
+
+### Training rows on a chat server
+
+vLLM 0.32.0's `/v1/chat/completions` answers a training row's image part with HTTP 400 (`Unsupported chat content part type: 'image'`). It takes an image as `{"type": "image_url", "image_url": {"url": ...}}`, where the URL is an `http(s)` URL the server downloads, a `data:` URI, or a `file://` path under the directory the server names in `--allowed-local-media-path`. A bare path is refused.
+
+A row loaded through `datasets` carries every key that any part of its column holds, so a text part reads `{"type": "text", "image": null, "text": ...}` and an image part gains `"text": null`. vLLM passes a text part's extra keys on to the template, and Qwen3-VL's template renders a user or tool part that holds an `image` key as an image, null or not. A row whose image parts are converted and whose nulls are kept therefore renders each user text part as one more image slot, with its text gone. The conversion has to drop null keys too, as training does.
+
+This converter runs wherever Halo is installed. It rebuilds the messages as training reads them, from a conversation stored as a JSON string, the `images` column and HuggingFaceM4 pairs too, and drops null keys. It writes each image as a PNG `data:` URI in the mode training decoded it in, and a CMYK image, which PNG cannot hold, as RGBA. On every payload form above, and for RGBA, LA, L, P, 1-bit and CMYK images, vLLM loads from the URI the RGB pixels that Qwen3-VL's processor took from the same row in training, since both flatten transparency onto white:
+
+```python
+import base64
+import io
+import json
+
+from halo.data.conversation import fold_system_into_conversation, resolve_json_value
+from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
+from halo.data.vlm_render import decode_image_part
+
+
+def image_url_part(part):
+    image = decode_image_part(part)
+    if image.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
+        image = image.convert("RGBA")  # a mode PNG cannot hold, such as CMYK
+    png = io.BytesIO()
+    image.save(png, format="PNG")
+    url = "data:image/png;base64," + base64.b64encode(png.getvalue()).decode()
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def wire_tool_call(call):
+    """The call with its arguments as the JSON text the request takes."""
+    arguments = call["function"]["arguments"]
+    if isinstance(arguments, str):
+        return call
+    return {**call, "function": {**call["function"], "arguments": json.dumps(arguments, ensure_ascii=False)}}
+
+
+def to_chat_messages(conversation, images=None, system_prompt=None, model_supports_system_role=True):
+    """A training row's messages as /v1/chat/completions takes them: images is the row's images column, and
+    system_prompt and model_supports_system_role are the run's."""
+    messages = fold_system_into_conversation(
+        normalize_vlm_conversation(resolve_json_value(conversation), images),
+        system_prompt,
+        model_supports_system_role,
+        demote_existing_system=False,
+    )
+    for message in messages:
+        if message.get("tool_calls"):
+            message["tool_calls"] = [wire_tool_call(call) for call in message["tool_calls"]]
+            if message["content"] == "":
+                message["content"] = None  # "" reaches a list-content template as one empty text part, which is truthy
+        if isinstance(message["content"], list):
+            message["content"] = [
+                image_url_part(part) if part.get("type") == "image"
+                else {key: value for key, value in part.items() if value is not None}
+                for part in message["content"]
+            ]
+    return messages
+```
+
+The converter applies the run's `system_prompt` and `model_supports_system_role` as a VLM run does. Where the model has a system role, a row that opens with its own system turn keeps it and takes no prompt. A run that declares no image data takes the text path, which without the system role also folds a row's own system turn into the user turn after it.
+
+vLLM 0.32.0's request model takes a tool call's `arguments` only as JSON text, and refuses a call without `id` or `type`. The converter writes a mapping as JSON text. It also sends an empty tool-call turn's content as null, because vLLM passes `""` to Qwen3-VL's template as one empty text part, after which the template writes an extra newline. vLLM parses the text back into the mapping before the template renders, so the call renders as in training. A row whose arguments are text the template writes as stored ([Tool-call arguments](#tool-call-arguments)), such as compact JSON under Qwen3's template, renders on the server with the spacing of `json.dumps` instead.
+
+vLLM turns a `thinking` part into a `text` part before the template renders, so the Mistral Small 4 and Command A+ templates render it on the server as plain text. An assistant turn's `reasoning` or `reasoning_content` key reaches the template under both names, with the `reasoning` text where a turn holds both, and a `thinking` key is dropped.
 
 ## Preference (DPO/SMPO)
 
@@ -286,10 +370,75 @@ file whatever worker count it maps with.
 The key (`halo/data/pipeline/map_cache_key.py`) hashes the callable's source plus the source of every
 first-party module-level function it calls by bare name, so editing such a helper re-maps. A helper
 reached as a module attribute or a method stays out of the key, and editing it reuses stale rows: call
-helpers by bare name from a mapped function, a `functools.partial` of one, or a builder closure.
+helpers by bare name from a mapped function, a `functools.partial` of one, or a builder closure. A map
+with no `features=` over a dataset with a `Json` column in any split also hashes the source of the
+`Json` typing described below, whatever the map returns, and so does a map whose `features=` hold a
+`Json` leaf, whatever its dataset holds. A change to that typing maps those once more, every split of
+such a dataset. Every other map keeps its cache files. A `features=` schema enters the key whole, so a
+map that pins a column at another type maps again.
 
-Those two helpers carry their own rank ordering and must never be nested in a main-first block
-([Filesystem Handling](filesystem-handling.md#coordination-primitives)).
+`coordinated_map` and `coordinated_filter` carry their own rank ordering and must never be nested in
+a main-first block ([Filesystem Handling](filesystem-handling.md#coordination-primitives)).
+
+The JSON loader types a column whose dicts differ in keys as `Json`. Messages where one turn carries
+`thinking` or `tool_calls` and another does not load as `List(Json)`, and each message reads back with
+only its own keys. Tool-call `arguments` whose keys differ from row to row load as `Json` inside the
+message struct. Such a value is stored as JSON text with its floats rounded to ten decimal places, and
+read back off in the last digit: `1e-12` reads back as `0.0`, and `0.3` as `0.30000000000000004`. A
+string that is itself JSON text loads there as the value it parses to, `"42"` as `42` and `"null"` as
+None.
+`datasets` picks the `Json` type from the first 10 MB of the first file, so a key difference that
+first shows later fails the load with `DatasetGenerationError`.
+
+`datasets` first tries the input column's feature for a column a map returns under the same name, and
+a `Json` leaf takes any value, so that try never fails. Left to `datasets`, a rendered prompt over
+`List(Json)` is stored as its characters and a dict as its keys, and a string of JSON text such as
+`"7"` reads back as the value it parses to.
+
+A coordinated map retypes only input columns whose feature holds a `Json` leaf
+(`halo/data/pipeline/map_column_types.py`). A returned value whose lists and dicts match that feature
+down to its `Json` leaves stays under it, and a string of JSON text at a leaf reads back unchanged. Any
+other value takes the type `datasets` infers for it, under the column's name: a rendered string, a list
+of them over message lists, a dict over a list. Every other column is written as `datasets` writes it,
+so `"12"` returned over an `int64` column reads back as `12`. A map given `features=` writes that
+schema instead, and a string of JSON text returned at a `Json` leaf of it reads back unchanged too. So
+does one in a column the function reads and does not return, which `datasets` alone writes back from
+the value the function read.
+
+A `Json` column returned in both shapes raises a `TypeError` that names it, across workers and splits.
+A returned None fits either shape, and so does an empty list or a list of None beside other lists. A
+row that leaves the column out keeps the input's value and counts as the feature's shape, even when
+that value is an empty list. An input None counts as neither, except in a map given `input_columns`,
+whose function never sees the row. Return one shape per column, or write the other values under a new
+column name.
+
+The other shape goes to a new column, whose type `datasets` fixes at the first batch a worker writes:
+its first `writer_batch_size` rows, 1,000 by default, or the first batch of a batched map. A column that
+holds only None or empty lists there and the other shape after it raises a `TypeError` that names it,
+though at more workers the same map can pass. Return that shape from the first row on, such as `""` for
+a dropped prompt, or pass `features=` to such a map.
+
+A column a map adds under a new name is typed the same way, by each worker from its own first rows. A
+message list copied there takes the struct of the keys those rows hold. Messages whose keys differ, or a
+key that is null in all of one worker's first rows, then give the workers types that do not concatenate,
+or a type that a later batch does not cast to.
+
+Online GRPO's map writes the prompt messages to `conversation` under `features=`: a message list in
+the prompt column's own type, a string as its one user turn. So each message keeps the keys it loaded
+with at any worker count, and a value outside a `Json` field reads back as it loaded. A `Json` field is
+encoded again: text the JSON loader stored reads back the same, and text stored unrounded, as a string
+column cast to `Json` holds it, comes back rounded as above. Where the prompt's type cannot hold the
+`system_prompt` turn, as with content given as a list of parts, `conversation` is `List(Json)` and
+every float in its messages is rounded so.
+
+Environment GRPO's map pins its columns too. The prompt messages go under `prompt`: a message list at
+the `prompt_field` column's type, a string as its one user turn of text, and a column of any other type
+as `List(Json)`. A renamed `answer_field` is copied to `answer` at that column's type, over a row's own
+`answer`, unless `context_fields` names `answer`: that column then stays and the renamed one is dropped.
+The context fields, and a row's own `answer` where nothing is copied over it, pass through as they
+loaded. A float inside a struct-typed message stays exact, which `Json` would round. The preference map
+that builds the `generate_eval_examples` prompts returns no prompt column, only each pair's replies and
+its tokenized generation prompt, so a dataset's own `prompt` column passes through as it loaded.
 
 ## Chat templates
 
@@ -344,10 +493,12 @@ and a `source: reward_model` reward term (`ServedRewardModel`) hand a call to th
 
 The VLM render (`render_vlm_text`, `halo/data/vlm_render.py`) applies it under the processor's own template to every row it
 renders: SFT-VLM and VLM self-distillation, the `--is_vlm` bake, and the SMPO and Bradley-Terry reward image
-rows. A VLM row's messages keep every key beside their role and content (`tool_calls`, `reasoning_content`, a
-tool reply's `tool_call_id` and `name`) through the row map's pinned schema, as JSON text
-(`MESSAGE_FIELDS_KEY`), so such a row renders as the text path renders it, its image placeholders aside, except
-under a template that writes a tool reply only from string content ([Inkling](../models/inkling.md#multimodal-training)).
+rows. A VLM row's messages keep their content as written and every key beside their role and content
+(`tool_calls`, `reasoning_content`, a tool reply's `tool_call_id` and `name`, as JSON text under
+`MESSAGE_FIELDS_KEY`) through the row map's pinned schema, so such a row renders as the text path renders it,
+its image placeholders aside. A string content reaches the template as that string, JSON text such as `"42"`
+included. Only under a template that writes no string content, one looping over a content's parts as LLaVA's does,
+is it handed over as one text part (`supports_string_content`, probed once per template).
 
 ### Special-token ownership
 

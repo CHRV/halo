@@ -183,7 +183,7 @@ def _has_restart(position_ids: torch.Tensor) -> bool:
     return restarts
 
 
-def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tuple[int, torch.Tensor], ...]:
+def layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tuple[int, torch.Tensor], ...]:
     positions = getattr(convolution, "document_positions", None)
     if positions is None or positions.dim() != 2:
         return ()
@@ -209,7 +209,7 @@ def _short_convolution_forward(upstream):
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        taps = () if cache is not None else layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
                 self,
@@ -241,7 +241,7 @@ def _dynamic_short_convolution_forward(upstream):
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        taps = () if cache is not None else layer_crossing_taps(self, hidden_states)
         if not taps:
             return upstream(
                 self,

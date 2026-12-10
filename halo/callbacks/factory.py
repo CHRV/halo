@@ -8,10 +8,13 @@ from transformers import TrainerCallback
 
 from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
+from halo.callbacks.inkling2_mini_kernels import Inkling2MiniKernelsCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
+from halo.models.families.inkling2_mini_kernels import supports_inkling2_mini_kernels
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
 
@@ -88,6 +91,9 @@ def build_run_callbacks(
                 log_every_n_steps=_metric_log_period(training_config),
             )
         )
+
+    if env_flag("HALO_INKLING2_MINI_KERNELS", True) and supports_inkling2_mini_kernels(model):
+        callbacks.append(Inkling2MiniKernelsCallback())
 
     if args.enable_torch_profiler:
         callbacks.append(

@@ -9,6 +9,7 @@
 - Best-use tracks: modal
 - Team lead: @CHRV
 - Branch of the public fork that holds the final code: inkling2-mini-kernels
+- Writeup: https://huggingface.co/spaces/CHRV/inkling2-mini-halo (English and French)
 
 ## What changed and why
 

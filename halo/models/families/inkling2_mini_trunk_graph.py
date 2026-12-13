@@ -35,17 +35,17 @@ class _InFlight:
 
 
 class TrunkGraph:
-    """Replaces ``text.forward`` until ``remove``; ``layers`` are the decoder layers whose checkpointing it checks."""
+    """Replaces ``model.forward`` until ``remove``; ``layers`` are the decoder layers whose checkpointing it checks."""
 
-    def __init__(self, text: nn.Module, layers: list[nn.Module]):
-        self.text, self.layers = text, layers
-        self._forward = text.forward
+    def __init__(self, model: nn.Module, layers: list[nn.Module]):
+        self.text, self.layers = model, layers
+        self._forward = model.forward
         self._key = None
         self._graphed = None
         self._seen: list = []
         self._failed = False
         self._in_flight = None
-        text.forward = self._call
+        model.forward = self._call
 
     def remove(self) -> None:
         self.text.__dict__.pop("forward", None)

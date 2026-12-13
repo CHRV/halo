@@ -1,9 +1,7 @@
 """The projections of an attention module that read one input, in Triton: one forward kernel computes every
-projection's base GEMM and its LoRA term (x A^T in the same K loop, then s (xA) B^T in the epilogue, one rounding) and
-writes each projection to its own contiguous output; the backward computes dX for all of them in one kernel,
-accumulating dy W and (s dy B) A in registers, then dB and dA in one kernel each. The frozen weights, the LoRA A and B
-of the projections become views of three shared buffers, so no step concatenates anything. Outputs and gradients are
-reached through pointer tables, one entry per projection."""
+projection's base GEMM and LoRA term (x A^T in the same K loop, s (xA) B^T in the epilogue, one rounding) into its own
+output; one backward kernel computes dX for all of them (dy W and (s dy B) A in registers), then dB and dA take one
+kernel each. Frozen weights and LoRA A and B are views of three shared buffers, so no step concatenates anything."""
 
 from dataclasses import dataclass
 

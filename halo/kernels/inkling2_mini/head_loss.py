@@ -1,9 +1,8 @@
-"""Inkling-2-Mini's language-model head, its logit softcap and the token cross entropy as one autograd function over
-row chunks: the full fp32 logits the model's forward builds (and keeps for the backward, three times over through the
-softcap and the cross entropy) are never built; the backward recomputes each chunk's head output. Per chunk, one Triton
-kernel reads the bf16 head output once in each direction: softcap, bf16 logits, logsumexp and target logit forward,
-the logit gradient written in place backward. The softcapped logits are returned in bf16 for the trainer's metrics,
-outside the graph."""
+"""Inkling-2-Mini's language-model head, logit softcap and token cross entropy as one autograd function over row
+chunks, so the model's full fp32 logits are never built; the backward recomputes each chunk's head output. Per chunk,
+one Triton kernel reads the bf16 head output once in each direction: softcap, bf16 logits, logsumexp and target logit
+forward, the logit gradient in place backward. The softcapped bf16 logits go to the trainer's metrics, outside the
+graph."""
 
 import torch
 import triton

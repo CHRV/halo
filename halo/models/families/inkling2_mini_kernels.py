@@ -26,6 +26,7 @@ from halo.checkpoint.reading import resolve_checkpoint_weights
 from halo.env import env_flag
 from halo.kernels.inkling2_mini import (
     attention,
+    attention_projections,
     attnres,
     dynconv,
     glu,
@@ -38,7 +39,6 @@ from halo.kernels.inkling2_mini import (
     quantized_experts,
     rmsnorm,
     router_split,
-    shared_projections,
     sheared_bias,
     shortconv,
 )
@@ -446,7 +446,7 @@ def _key_value_tail(projection, states, hidden_states, conv_mask, cache_offset, 
     return projection.norm(states).transpose(1, 2)
 
 
-def _shared_projections(module) -> shared_projections.SharedProjections | None:
+def _attention_projections(module) -> attention_projections.SharedProjections | None:
     """q, the relative bias, the output gate and the sinks always read the query input, k and v too when they share
     it: one plan over the six, the first four forming a group of their own."""
     parts = [
@@ -458,9 +458,9 @@ def _shared_projections(module) -> shared_projections.SharedProjections | None:
         ("v", module.v_proj.linear),
     ]
     try:
-        return shared_projections.SharedProjections(parts, groups=[4, 6])
+        return attention_projections.SharedProjections(parts, groups=[4, 6])
     except ValueError as exc:
-        _fall_back("shared_projections", str(exc))
+        _fall_back("attention_projections", str(exc))
         return None
 
 
@@ -470,7 +470,7 @@ def _fused_attention_forward(module, own, attention_kernels, shear_kernels, seen
     with them unchanged."""
     signature = inspect.signature(own)
     heads, dim = module.num_heads, module.head_dim
-    shared = _shared_projections(module)
+    shared = _attention_projections(module)
 
     def forward(*args, **kwargs):
         bound = signature.bind(*args, **kwargs).arguments

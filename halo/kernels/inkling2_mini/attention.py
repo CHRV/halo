@@ -22,7 +22,6 @@ DQ = {
     "warps": 8,
     "stages": 3,
 }  # no warp specialization (the dbias write inside the loop refuses it)
-COPY = {"BM": 16, "BN": 128, "warps": 4, "stages": 1}
 
 
 @triton.jit
@@ -428,15 +427,6 @@ def _compile(fn, which, heads, kv_heads, dim, extent, window, tile, arch):
     )
 
 
-def _copy_kernel(fn, names, heads, extent, arch):
-    sig = {names[0]: "*bf16", names[1]: "*bf16", "T": "i32"}
-    const = {"H": heads, "E": extent, "WS": extent + SHEAR, "BM": COPY["BM"], "BN": COPY["BN"]}
-    sig.update({k: "constexpr" for k in const})
-    return aot.compile_kernel(
-        fn, sig, const, arch=arch, num_warps=COPY["warps"], num_stages=COPY["stages"], divisible=(*names, "T")
-    )
-
-
 def _prep_kernel(heads, dim, arch):
     names = ("O", "DY", "SINK", "LSE", "DO", "DELTA", "DSINK", "GATE", "DG")
     sig = {n: ("*fp32" if n in _FP32 or n == "O" else "*bf16") for n in names}
@@ -473,10 +463,6 @@ def build_kernels(heads, kv_heads, dim, extent, window, arch=None):
         _prep_kernel(heads, dim, arch),
         0 < window < extent,
     )
-
-
-def _shape(cfg):
-    return cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent
 
 
 def supports(extent, window, dim):

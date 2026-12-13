@@ -17,6 +17,7 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from huggingface_hub import constants as hub_constants
 from huggingface_hub import snapshot_download
 from peft.tuners.lora.layer import Linear as LoraLinear
 from safetensors import safe_open
@@ -575,15 +576,34 @@ def _install_attention(model: nn.Module, undo, seen: Counter) -> int:
     return installed
 
 
+def _release_snapshot(config) -> str:
+    """The local directory of the checkpoint the model loaded: its own directory, else the cached Hub snapshot at the
+    config's commit. Halo names a Hub load by its repo id and may leave no commit on the config, so the repo's only
+    cached snapshot answers next, then main's; a cache that holds several snapshots and no main raises."""
+    source = config._name_or_path
+    if os.path.isdir(source):
+        return source
+    commit = getattr(config, "_commit_hash", None)
+    if commit:
+        return snapshot_download(source, revision=commit, local_files_only=True)
+    snapshots = os.path.join(hub_constants.HF_HUB_CACHE, f"models--{source.replace('/', '--')}", "snapshots")
+    found = sorted(os.listdir(snapshots)) if os.path.isdir(snapshots) else []
+    if len(found) == 1:
+        return os.path.join(snapshots, found[0])
+    if os.path.isfile(os.path.join(os.path.dirname(snapshots), "refs", "main")):
+        return snapshot_download(source, local_files_only=True)
+    raise ValueError(
+        f"the quantized experts read {source!r} from the Hub cache, which holds {len(found)} snapshots of it and no "
+        f"main ({snapshots}), and the model config names no commit. Remove the snapshots the run does not use, or "
+        "set HALO_INKLING2_MINI_QUANTIZED_EXPERTS=0 to keep the bf16 experts."
+    )
+
+
 class _ReleaseExperts:
     """The release checkpoint's packed experts, read per layer onto the device in the EP layer's row order."""
 
     def __init__(self, model: nn.Module):
-        config = unwrap_framework_wrappers(model).config
-        source = config._name_or_path
-        if not os.path.isdir(source):
-            source = snapshot_download(source, revision=getattr(config, "_commit_hash", None), local_files_only=True)
-        self._weights = resolve_checkpoint_weights(source)
+        self._weights = resolve_checkpoint_weights(_release_snapshot(unwrap_framework_wrappers(model).config))
         self._handles: dict[str, object] = {}
 
     def _tensor(self, key: str, device: torch.device) -> torch.Tensor:
@@ -632,6 +652,26 @@ def _dequantize_as_loaded(bank: FrozenExpertBank, dtype: torch.dtype) -> torch.T
     return out
 
 
+def _verify_release_matches(packed: FrozenExpertBank, param: torch.Tensor, where: str) -> None:
+    """Raises when the release's first expert, dequantized as transformers does, is not the loaded parameter's
+    (relative L2 over 1e-2): the snapshot read is not the checkpoint the model loaded."""
+    first = FrozenExpertBank(
+        packed.quant_format,
+        packed.data[:1],
+        packed.scales[:1],
+        None if packed.global_scale is None else packed.global_scale[:1],
+    )
+    got = _dequantize_as_loaded(first, param.dtype)[0].t().float()
+    want = param[0].float()
+    err = ((got - want).norm() / want.norm().clamp_min(1e-30)).item()
+    if not err <= 1e-2:
+        raise ValueError(
+            f"{where}: the release snapshot's first expert differs from the loaded parameter (relative L2 {err:.2e}); "
+            "the Hub cache holds another commit than the run loaded. Set HALO_INKLING2_MINI_QUANTIZED_EXPERTS=0 to "
+            "keep the bf16 experts."
+        )
+
+
 def _quantized_base_proj(banks: dict[str, quantized_experts.QuantizedExpertBank]):
     def base_proj(x, weight_attr, offs, out_dtype):
         return quantized_experts.quantized_expert_projection(x, offs, banks[weight_attr]).to(out_dtype)
@@ -676,6 +716,7 @@ def _install_quantized_experts(model: nn.Module, undo: list[Undo]) -> int:
                     f"layer {layer} {attr}: release bank [{packed.num_experts}, {packed.out_features}, "
                     f"{packed.in_features}] does not match the parameter {list(param.shape)}"
                 )
+            _verify_release_matches(packed, param, f"layer {layer} {attr}")
             banks[attr] = quantized_experts.build_quantized_expert_bank(
                 packed.quant_format, packed.data, packed.scales, packed.global_scale
             )

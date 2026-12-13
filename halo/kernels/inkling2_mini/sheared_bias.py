@@ -118,12 +118,6 @@ def supports(extent, d_rel):
     return extent % SHEAR == 0 and d_rel >= 16 and d_rel & (d_rel - 1) == 0
 
 
-def _aligned(x):
-    """x contiguous and 16-byte aligned, as the kernels declare it (divisible); copied otherwise."""
-    x = x.contiguous()
-    return x if x.data_ptr() % 16 == 0 else x.clone()
-
-
 _expanded_cache = {}
 
 
@@ -145,30 +139,37 @@ def expanded(proj):
     return px
 
 
+def shear_forward(kernels, r, proj):
+    """S [B, H, T, E + 128] from relative_states r [B, T, H, d_rel], outside autograd; r must be aligned."""
+    fwd, _ = kernels
+    b, t, h, dr = r.shape
+    extent = proj.shape[-1]
+    if t % SHEAR or extent % SHEAR:
+        raise ValueError(f"length {t} and extent {extent} must be multiples of {SHEAR}")
+    s = torch.empty(b, h, t, extent + SHEAR, dtype=torch.bfloat16, device=r.device)
+    fwd[(triton.cdiv(t // SHEAR * b * h, RB), SHEAR, 1)](r, expanded(proj), s, t, b * h)
+    return s
+
+
+def shear_backward(kernels, ds, proj, shape):
+    """dr [B, T, H, d_rel] from dS, outside autograd."""
+    _, bwd = kernels
+    b, t, h, dr = shape
+    dr_out = torch.empty(shape, dtype=torch.bfloat16, device=ds.device)
+    bwd[(triton.cdiv(t // SHEAR * b * h, RB), SHEAR, 1)](aot.aligned(ds), expanded(proj), dr_out, t, b * h)
+    return dr_out
+
+
 class _Shear(torch.autograd.Function):
     @staticmethod
     def forward(c, r, proj, kernels):
-        fwd, _ = kernels
-        r = _aligned(r)
-        b, t, h, dr = r.shape
-        extent = proj.shape[-1]
-        if t % SHEAR or extent % SHEAR:
-            raise ValueError(f"length {t} and extent {extent} must be multiples of {SHEAR}")
-        s = torch.empty(b, h, t, extent + SHEAR, dtype=torch.bfloat16, device=r.device)
-        px = expanded(proj)
-        fwd[(triton.cdiv(t // SHEAR * b * h, RB), SHEAR, 1)](r, px, s, t, b * h)
-        c.save_for_backward(px)
-        c.kernels, c.shape = kernels, r.shape
-        return s
+        r = aot.aligned(r)
+        c.proj, c.kernels, c.shape = proj, kernels, r.shape
+        return shear_forward(kernels, r, proj)
 
     @staticmethod
     def backward(c, ds):
-        (px,) = c.saved_tensors
-        _, bwd = c.kernels
-        b, t, h, dr = c.shape
-        dr_out = torch.empty(c.shape, dtype=torch.bfloat16, device=ds.device)
-        bwd[(triton.cdiv(t // SHEAR * b * h, RB), SHEAR, 1)](_aligned(ds), px, dr_out, t, b * h)
-        return dr_out, None, None
+        return shear_backward(c.kernels, ds, c.proj, c.shape), None, None
 
 
 def sheared_bias(kernels, relative_states, proj):

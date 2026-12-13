@@ -85,8 +85,8 @@ def _kernels(channels, k, round_conv=True, arch=None):
     sig_f = {"x": "*bf16", "w": "*fp32", "y": "*bf16", "n_rows": "i32", "T": "i32", **cn}
     sig_b = {"dy": "*bf16", "w": "*fp32", "dx": "*bf16", "n_rows": "i32", "T": "i32", **cn}
     return (
-        aot.compile_kernel(_sc_fwd, sig_f, const, arch=arch, num_warps=WARPS),
-        aot.compile_kernel(_sc_bwd, sig_b, const, arch=arch, num_warps=WARPS),
+        aot.compile_kernel(_sc_fwd, sig_f, const, arch=arch, num_warps=WARPS, divisible=("x", "w", "y")),
+        aot.compile_kernel(_sc_bwd, sig_b, const, arch=arch, num_warps=WARPS, divisible=("dy", "w", "dx")),
     )
 
 
@@ -95,7 +95,7 @@ def build(ref, ctx):
     weight = module.conv1d.weight
     if weight.requires_grad or weight.dtype not in (torch.bfloat16, torch.float32) or module.conv1d.bias is not None:
         raise ValueError("the kernel supports frozen weights (bf16 or fp32) without bias only")
-    w = weight.detach().squeeze(1).float().contiguous()  # [C, K], exact from bf16
+    w = aot.aligned(weight.detach().squeeze(1).float())  # [C, K], exact from bf16
     channels, k = w.shape
     if channels % BC:
         raise ValueError(f"{channels} channels: not a multiple of BC={BC}")
@@ -104,7 +104,7 @@ def build(ref, ctx):
     class _ShortConv(torch.autograd.Function):
         @staticmethod
         def forward(c, x):
-            x = x.contiguous()
+            x = aot.aligned(x)
             rows, seq = x.numel() // channels, x.shape[1]
             y = torch.empty_like(x)
             fwd[(triton.cdiv(rows, BT), channels // BC, 1)](x, w, y, rows, seq)
@@ -113,7 +113,7 @@ def build(ref, ctx):
 
         @staticmethod
         def backward(c, dy):
-            dy = dy.contiguous()
+            dy = aot.aligned(dy)
             rows = dy.numel() // channels
             dx = torch.empty_like(dy)
             bwd[(triton.cdiv(rows, BT), channels // BC, 1)](dy, w, dx, rows, c.seq)

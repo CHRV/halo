@@ -4,20 +4,23 @@ warp specialization (Triton 3.6's is wrong on Hopper). The sheared bias S [B, H,
 of query block M -> column c = j - M + E) and dS returns in it. The forward also writes o in fp32 (O32), read only
 by the backward prep: Delta enters dS = P (dP - Delta), where a bf16 o would be amplified."""
 
+from typing import NamedTuple
+
 import torch
 import triton
 import triton.language as tl
 
-from halo.kernels.inkling2_mini import aot
+from halo.kernels.inkling2_mini import aot, sheared_bias
 
 SHEAR = 128  # query block of the shear; a multiple of BM
-FWD = {"BM": 128, "BN": 64, "warps": 8, "stages": 2}
-DKDV = {"BM": 32, "BN": 64, "warps": 4, "stages": 2}
+LOG2E = tl.constexpr(1.4426950408889634)
+FWD = {"BM": 128, "BN": 64, "warps": 8, "stages": 3}
+DKDV = {"BM": 64, "BN": 64, "warps": 4, "stages": 2}
 DQ = {
     "BM": 128,
     "BN": 64,
     "warps": 8,
-    "stages": 2,
+    "stages": 3,
 }  # no warp specialization (the dbias write inside the loop refuses it)
 COPY = {"BM": 16, "BN": 128, "warps": 4, "stages": 1}
 
@@ -144,6 +147,7 @@ def _bwd_dkdv(
     BN: tl.constexpr,
     WS: tl.constexpr,
 ):
+    """dK/dV per key block, summed over the query heads sharing that KV head; no atomics."""
     pid_n = tl.program_id(0)
     bkv = tl.program_id(1)
     b = bkv // KVH
@@ -157,7 +161,7 @@ def _bwd_dkdv(
     v = v_desc.load([n0, 0])
     dk = tl.zeros([BN, D], tl.float32)
     dv = tl.zeros([BN, D], tl.float32)
-    qk_scale = sm_scale * 1.4426950408889634
+    qk_scale = sm_scale * LOG2E
     offs_n = n0 + tl.arange(0, BN)
     if WIN > 0:  # noqa: SIM108
         hi = tl.minimum(n0 + BN + WIN - 1, T)
@@ -171,26 +175,42 @@ def _bwd_dkdv(
         q_desc = tl.make_tensor_descriptor(Q + q_off, shape=[T, D], strides=[SQT, 1], block_shape=[BM, D])
         do_desc = tl.make_tensor_descriptor(DO + q_off, shape=[T, D], strides=[SQT, 1], block_shape=[BM, D])
         s_desc = tl.make_tensor_descriptor(PB + row * WS, shape=[T, WS], strides=[WS, 1], block_shape=[BM, BN])
-        for m0 in tl.range(n0, hi, BM):
+        if WIN > 0:
+            far = hi  # the window lies inside the bias extent
+        else:
+            far = ((n0 + E) // 128) * 128 + 128
+            far = n0 + ((far - n0 + BM - 1) // BM) * BM
+        for m0 in tl.range(n0, tl.minimum(far, hi), BM):  # near: every tile has a bias tile
             offs_m = m0 + tl.arange(0, BM)
             q = q_desc.load([m0, 0])
             do = do_desc.load([m0, 0])
-            lse2 = tl.load(LSE + row + offs_m) * 1.4426950408889634
+            lse2 = tl.load(LSE + row + offs_m) * LOG2E
             delta = tl.load(DELTA + row + offs_m)
             blk = (m0 // 128) * 128
             st = tl.dot(k, q.T) * qk_scale
+            st += tl.trans(s_desc.load([m0, n0 - blk + E]).to(tl.float32)) * LOG2E
+            edge = m0 < n0 + BN
             if WIN > 0:
-                st += tl.trans(s_desc.load([m0, n0 - blk + E]).to(tl.float32)) * 1.4426950408889634
-            else:
-                on = (n0 >= blk - E).to(tl.float32)
-                st += tl.trans(s_desc.load([m0, tl.maximum(n0 - blk + E, 0)]).to(tl.float32)) * (
-                    1.4426950408889634 * on
-                )
-            dist = offs_m[None, :] - offs_n[:, None]
-            valid = dist >= 0
-            if WIN > 0:
-                valid = valid & (dist < WIN)
-            pt = tl.where(valid, tl.math.exp2(st - lse2[None, :]), 0.0)
+                edge = edge | (m0 + BM - WIN > n0)
+            if edge:  # only the causal diagonal and, for a window, its far edge
+                dist = offs_m[None, :] - offs_n[:, None]
+                valid = dist >= 0
+                if WIN > 0:
+                    valid = valid & (dist < WIN)
+                st = tl.where(valid, st, float("-inf"))
+            pt = tl.math.exp2(st - lse2[None, :])
+            dv = tl.dot(pt.to(tl.bfloat16), do, dv)
+            dpt = tl.dot(v, do.T)
+            dst = pt * (dpt - delta[None, :])
+            dk = tl.dot(dst.to(tl.bfloat16), q, dk)
+        for m0 in tl.range(far, hi, BM):  # far (full attention only): no bias load or transpose
+            offs_m = m0 + tl.arange(0, BM)
+            q = q_desc.load([m0, 0])
+            do = do_desc.load([m0, 0])
+            lse2 = tl.load(LSE + row + offs_m) * LOG2E
+            delta = tl.load(DELTA + row + offs_m)
+            st = tl.dot(k, q.T) * qk_scale
+            pt = tl.math.exp2(st - lse2[None, :])
             dv = tl.dot(pt.to(tl.bfloat16), do, dv)
             dpt = tl.dot(v, do.T)
             dst = pt * (dpt - delta[None, :])
@@ -229,9 +249,10 @@ def _bwd_dq(
     BN: tl.constexpr,
     WS: tl.constexpr,
 ):
+    """dQ and dS per query block. dS is written only on the causal / window bias band."""
     if WIN > 0:  # noqa: SIM108
         pid_m = tl.program_id(0)
-    else:  # full attention: heaviest blocks (end of sequence) first
+    else:  # full attention: longest chains first
         pid_m = tl.cdiv(T, BM) - 1 - tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -252,24 +273,30 @@ def _bwd_dq(
     q = q_desc.load([m0, 0])
     do = do_desc.load([m0, 0])
     offs_m = m0 + tl.arange(0, BM)
-    lse2 = tl.load(LSE + row + offs_m) * 1.4426950408889634
+    lse2 = tl.load(LSE + row + offs_m) * LOG2E
     delta = tl.load(DELTA + row + offs_m)
     dq = tl.zeros([BM, D], tl.float32)
-    qk_scale = sm_scale * 1.4426950408889634
+    qk_scale = sm_scale * LOG2E
     if WIN > 0:  # noqa: SIM108
         lo = tl.maximum(m0 - WIN, 0)
     else:
         lo = 0
-    for n0 in tl.range(lo, m0 + BM, BN):
+    near = tl.maximum(lo, blk - E)
+    for n0 in tl.range(lo, near, BN):  # far (full attention only): no bias load
+        k = k_desc.load([n0, 0])
+        v = v_desc.load([n0, 0])
+        p = tl.math.exp2(tl.dot(q, k.T) * qk_scale - lse2[:, None])
+        dp = tl.dot(do, v.T)
+        ds = p * (dp - delta[:, None])
+        dq = tl.dot(ds.to(tl.bfloat16), k, dq)
+    for n0 in tl.range(near, m0 + BM, BN):  # near: every tile has a bias tile
         k = k_desc.load([n0, 0])
         v = v_desc.load([n0, 0])
         s = tl.dot(q, k.T) * qk_scale
-        if WIN > 0:
-            s += s_desc.load([m0, n0 - blk + E]).to(tl.float32) * 1.4426950408889634
-        else:
-            on = (n0 >= blk - E).to(tl.float32)
-            s += s_desc.load([m0, tl.maximum(n0 - blk + E, 0)]).to(tl.float32) * (1.4426950408889634 * on)
-        p = tl.math.exp2(s - lse2[:, None])
+        sb = s_desc.load([m0, n0 - blk + E]).to(tl.float32)
+        # (qk * scale - lse2) and (bias * log2(e)) share one FFMA chain; this is a
+        # reassociation of s * scale + bias * log2(e) - lse2, not a new formula.
+        s = tl.math.fma(sb, LOG2E, s - lse2[:, None])
         edge = n0 + BN > m0
         if WIN > 0:
             edge = edge | (n0 < m0 + BM - WIN)
@@ -278,11 +305,11 @@ def _bwd_dq(
             valid = dist >= 0
             if WIN > 0:
                 valid = valid & (dist < WIN)
-            p = tl.where(valid, p, 0.0)
+            s = tl.where(valid, s, float("-inf"))
+        p = tl.math.exp2(s)
         dp = tl.dot(do, v.T)
         ds = p * (dp - delta[:, None])
-        if n0 >= blk - E:
-            ds_desc.store([m0, n0 - blk + E], ds.to(tl.bfloat16))
+        ds_desc.store([m0, n0 - blk + E], ds.to(tl.bfloat16))
         dq = tl.dot(ds.to(tl.bfloat16), k, dq)
     dq_desc.store([m0, 0], (dq * sm_scale).to(tl.bfloat16))
 
@@ -304,10 +331,9 @@ def _bwd_prep(
     SQT,
     H: tl.constexpr,
     D: tl.constexpr,
-    BM: tl.constexpr,  # noqa: E741
-):  # O: contiguous fp32 output [B, H, T, D] (gate included)
-    """dO = dy share, Delta = share rowsum(dy o), dsink = -(1 - share) rowsum(dy o), dg = dy y (1 - sigmoid(g)), with o
-    the final output (already multiplied by share): the lse and sink gradients need no intermediate tensor."""
+    BM: tl.constexpr,
+):
+    """dO, Delta, dSink and dGate from the fp32 forward output (needed to avoid amplifying bf16 O)."""
     pid_m = tl.program_id(0)
     bh = tl.program_id(1)
     b = bh // H
@@ -323,7 +349,10 @@ def _bwd_prep(
     dg_desc = tl.make_tensor_descriptor(DG + off, shape=[T, D], strides=[SQT, 1], block_shape=[BM, D])
     dy = dy_desc.load([m0, 0]).to(tl.float32)
     y = o_desc.load([m0, 0])
-    sg = tl.sigmoid(g_desc.load([m0, 0]).to(tl.float32))
+    gate = g_desc.load([m0, 0]).to(tl.float32)
+    # __fdividef: PTX approximate division, at most a few fp32 ulp. It is used only here;
+    # share below keeps tl.sigmoid because Delta and dS are more sensitive to its rounding.
+    sg = tl.extra.cuda.libdevice.fast_dividef(1.0, 1.0 + tl.math.exp2(-gate * LOG2E))
     r = tl.sum(dy * y, 1)
     share = tl.sigmoid(tl.load(LSE + row + offs_m) - tl.load(SINK + row + offs_m).to(tl.float32))
     do_desc.store([m0, 0], (dy * sg * share[:, None]).to(tl.bfloat16))
@@ -370,7 +399,7 @@ _SIG = {
     "dq": ("Q", "K", "V", "PB", "DO", "LSE", "DELTA", "DQ", "DPB"),
 }
 _FP32 = {"LSE", "DELTA", "SINK", "DSINK", "O32"}
-PREP = {"BM": 32, "warps": 4, "stages": 1}
+PREP = {"BM": 64, "warps": 4, "stages": 1}
 _STRIDES = ("SQB", "SQH", "SQT", "SKB", "SKH", "SKT")
 
 
@@ -425,14 +454,25 @@ def _prep_kernel(heads, dim, arch):
     )
 
 
+class Kernels(NamedTuple):
+    fwd: object
+    dkdv: object
+    dq: object
+    prep: object
+    zero_ds: (
+        bool  # the backward leaves the bias columns outside the window unwritten, and the bias backward rereads them
+    )
+
+
 def build_kernels(heads, kv_heads, dim, extent, window, arch=None):
-    return (
+    """The Triton kernels of one attention shape."""
+    return Kernels(
         _compile(_fwd, "fwd", heads, kv_heads, dim, extent, window, FWD, arch),
         _compile(_bwd_dkdv, "dkdv", heads, kv_heads, dim, extent, window, DKDV, arch),
         _compile(_bwd_dq, "dq", heads, kv_heads, dim, extent, window, DQ, arch),
         _prep_kernel(heads, dim, arch),
         0 < window < extent,
-    )  # dQ does not write the bias columns outside the window, which the bias backward rereads
+    )
 
 
 def _shape(cfg):
@@ -474,49 +514,83 @@ def _scratch(size, alignment, stream):
     return torch.empty(size, dtype=torch.int8, device="cuda")
 
 
+def _forward(c, q, k, v, s, sinks, gate, scale, kernels):
+    """Runs the forward on ctx c; returns o and the tensors the backward reads besides s."""
+    fwd = kernels.fwd
+    triton.set_allocator(_scratch)
+    q, k = _strided(q), _strided(k)
+    v = _like(_strided(v), k)
+    gate = _like(_strided(gate), q)
+    b, h, t, d = q.shape
+    if t % SHEAR or s.shape != (b, h, t, s.shape[-1]) or not s.is_contiguous():
+        raise ValueError("expected a contiguous sheared bias [B, H, T, E + 128] and T a multiple of 128")
+    sink = sinks.reshape(b, h, t).float().contiguous()
+    o = torch.empty_strided(q.shape, q.stride(), dtype=q.dtype, device=q.device)
+    lse = torch.empty(b, h, t, dtype=torch.float32, device=q.device)
+    o32 = torch.empty(b, h, t, d, dtype=torch.float32, device=q.device)
+    fwd[(t // FWD["BM"], b * h, 1)](q, k, v, s, o, lse, sink, o32, gate, t, *_strides(q, k), scale)
+    c.scale, c.kernels, c.sink_shape, c.sink_dtype = scale, kernels, sinks.shape, sinks.dtype
+    return o, (q, k, v, o32, lse, sink, gate)
+
+
+def _backward(c, dy, q, k, v, s, o32, lse, sink, gate):
+    """dq, dk, dv, dS, dsinks and dgate from the tensors _forward kept and the sheared bias s."""
+    kernels = c.kernels
+    triton.set_allocator(_scratch)
+    b, h, t, _ = q.shape
+    kvh = k.shape[1]
+    dy = _like(_strided(dy), q)
+    do = torch.empty_strided(q.shape, q.stride(), dtype=q.dtype, device=q.device)
+    dg = torch.empty_strided(q.shape, q.stride(), dtype=q.dtype, device=q.device)
+    delta = torch.empty(b, h, t, dtype=torch.float32, device=q.device)
+    dsink = torch.empty(b, h, t, dtype=torch.float32, device=q.device)
+    kernels.prep[(t // PREP["BM"], b * h, 1)](o32, dy, sink, lse, do, delta, dsink, gate, dg, t, *q.stride()[:3])
+    # otherwise the backward writes the whole band that is reread
+    ds = torch.zeros_like(s) if kernels.zero_ds else torch.empty_like(s)
+    dq = torch.empty_strided(q.shape, q.stride(), dtype=q.dtype, device=q.device)
+    dk = torch.empty_strided(k.shape, k.stride(), dtype=k.dtype, device=k.device)
+    dv = torch.empty_strided(k.shape, k.stride(), dtype=k.dtype, device=k.device)
+    st = _strides(q, k)
+    kernels.dkdv[(t // DKDV["BN"], b * kvh, 1)](q, k, v, s, do, lse, delta, dk, dv, t, *st, c.scale)
+    kernels.dq[(t // DQ["BM"], b * h, 1)](q, k, v, s, do, lse, delta, dq, ds, t, *st, c.scale)
+    return dq, dk, dv, ds, dsink.reshape(c.sink_shape).to(c.sink_dtype), dg
+
+
 class _Attn(torch.autograd.Function):
     @staticmethod
     def forward(c, q, k, v, s, sinks, gate, scale, kernels):
-        fwd = kernels[0]
-        triton.set_allocator(_scratch)
-        q, k = _strided(q), _strided(k)
-        v = _like(_strided(v), k)
-        gate = _like(_strided(gate), q)
-        b, h, t, d = q.shape
-        if t % SHEAR or s.shape != (b, h, t, s.shape[-1]) or not s.is_contiguous():
-            raise ValueError("expected a contiguous sheared bias [B, H, T, E + 128] and T a multiple of 128")
-        sink = sinks.reshape(b, h, t).float().contiguous()
-        o = torch.empty_strided(q.shape, q.stride(), dtype=q.dtype, device=q.device)
-        lse = torch.empty(b, h, t, dtype=torch.float32, device=q.device)
-        o32 = torch.empty(b, h, t, d, dtype=torch.float32, device=q.device)
-        fwd[(t // FWD["BM"], b * h, 1)](q, k, v, s, o, lse, sink, o32, gate, t, *_strides(q, k), scale)
+        o, kept = _forward(c, q, k, v, s, sinks, gate, scale, kernels)
+        q, k, v, o32, lse, sink, gate = kept
         c.save_for_backward(q, k, v, s, o32, lse, sink, gate)
-        c.scale, c.kernels, c.sink_shape, c.sink_dtype = scale, kernels, sinks.shape, sinks.dtype
         return o
 
     @staticmethod
     def backward(c, dy):
         q, k, v, s, o32, lse, sink, gate = c.saved_tensors
-        _, dkdv, dq_k, prep, zero_ds = c.kernels
-        triton.set_allocator(_scratch)
-        b, h, t, _ = q.shape
-        kvh = k.shape[1]
-        dy = _like(_strided(dy), q)
-        do = torch.empty_strided(q.shape, q.stride(), dtype=q.dtype, device=q.device)
-        dg = torch.empty_strided(q.shape, q.stride(), dtype=q.dtype, device=q.device)
-        delta = torch.empty(b, h, t, dtype=torch.float32, device=q.device)
-        dsink = torch.empty(b, h, t, dtype=torch.float32, device=q.device)
-        prep[(t // PREP["BM"], b * h, 1)](o32, dy, sink, lse, do, delta, dsink, gate, dg, t, *q.stride()[:3])
-        dq = torch.empty_strided(q.shape, q.stride(), dtype=q.dtype, device=q.device)
-        dk = torch.empty_strided(k.shape, k.stride(), dtype=k.dtype, device=k.device)
-        dv = torch.empty_strided(k.shape, k.stride(), dtype=k.dtype, device=k.device)
-        ds = (
-            torch.zeros_like(s) if zero_ds else torch.empty_like(s)
-        )  # otherwise dQ writes the whole band that is reread
-        st = _strides(q, k)
-        dkdv[(t // DKDV["BN"], b * kvh, 1)](q, k, v, s, do, lse, delta, dk, dv, t, *st, c.scale)
-        dq_k[(t // DQ["BM"], b * h, 1)](q, k, v, s, do, lse, delta, dq, ds, t, *st, c.scale)
-        return dq, dk, dv, ds, dsink.reshape(c.sink_shape).to(c.sink_dtype), dg, None, None
+        return (*_backward(c, dy, q, k, v, s, o32, lse, sink, gate), None, None)
+
+
+class _AttnRelative(torch.autograd.Function):
+    """The attention with its sheared bias built from the relative states inside: the bias [B, H, T, E + 128] is not
+    kept for the backward but rebuilt there from the states, which are E / d_rel times smaller."""
+
+    @staticmethod
+    def forward(c, q, k, v, relative, proj, sinks, gate, scale, kernels, shear_kernels):
+        relative = aot.aligned(relative)
+        s = sheared_bias.shear_forward(shear_kernels, relative, proj)
+        o, kept = _forward(c, q, k, v, s, sinks, gate, scale, kernels)
+        c.save_for_backward(*kept, relative)
+        c.proj, c.shear_kernels = proj, shear_kernels
+        return o
+
+    @staticmethod
+    def backward(c, dy):
+        q, k, v, o32, lse, sink, gate, relative = c.saved_tensors
+        s = sheared_bias.shear_forward(c.shear_kernels, relative, c.proj)
+        dq, dk, dv, ds, dsink, dg = _backward(c, dy, q, k, v, s, o32, lse, sink, gate)
+        del s
+        drel = sheared_bias.shear_backward(c.shear_kernels, ds, c.proj, relative.shape)
+        return dq, dk, dv, drel, None, dsink, dg, None, None, None
 
 
 def attention(kernels, query, key, value, sheared_bias, sinks, gate, scale):
@@ -524,3 +598,9 @@ def attention(kernels, query, key, value, sheared_bias, sinks, gate, scale):
     is [B, H, T, D] (gate_proj logits, view of [B, T, H, D]). Differentiable in q, k, v, sheared bias, sinks and
     gate."""
     return _Attn.apply(query, key, value, sheared_bias, sinks, gate, scale, kernels)
+
+
+def attention_relative(kernels, shear_kernels, query, key, value, relative_states, proj, sinks, gate, scale):
+    """attention() with the sheared bias of relative_states [B, T, H, d_rel] bf16 and the frozen proj [d_rel, E] built
+    inside, and rebuilt in the backward instead of kept. Differentiable in q, k, v, relative_states, sinks and gate."""
+    return _AttnRelative.apply(query, key, value, relative_states, proj, sinks, gate, scale, kernels, shear_kernels)

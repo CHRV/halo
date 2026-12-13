@@ -129,8 +129,8 @@ def _kernels(heads, dim, thr, log, pos_bcast, cfg, arch=None):
         **cn,
     }
     return (
-        aot.compile_kernel(_clip_fwd, sig_f, const, arch=arch, num_warps=WARPS),
-        aot.compile_kernel(_clip_bwd, sig_b, const, arch=arch, num_warps=WARPS),
+        aot.compile_kernel(_clip_fwd, sig_f, const, arch=arch, num_warps=WARPS, divisible=("x", "scale", "y")),
+        aot.compile_kernel(_clip_bwd, sig_b, const, arch=arch, num_warps=WARPS, divisible=("x", "scale", "dy", "dx")),
     )
 
 
@@ -147,7 +147,7 @@ def build(ref, ctx):
     def get_scale(heads, dim, device):
         if (heads, dim) not in scales:
             scales[(heads, dim)] = (
-                module.scale.detach().float().contiguous()
+                aot.aligned(module.scale.detach().float())
                 if has_scale
                 else torch.ones(heads, dim, dtype=torch.float32, device=device)
             )
@@ -162,7 +162,7 @@ def build(ref, ctx):
     class _Clip(torch.autograd.Function):
         @staticmethod
         def forward(c, x, pos):
-            x = x.contiguous()
+            x = aot.aligned(x)
             heads, dim = x.shape[-2], x.shape[-1]
             scale = get_scale(heads, dim, x.device)
             rows, seq = x.numel() // dim, x.shape[1]
@@ -182,7 +182,7 @@ def build(ref, ctx):
             rows, seq = x.numel() // dim, x.shape[1]
             _, bwd = get(c.bcast, heads, dim)
             dx = torch.empty_like(x)
-            bwd[(triton.cdiv(rows, ROWS_ELEMS // dim), 1, 1)](x, scale, pos_t, dy.contiguous(), dx, rows, seq)
+            bwd[(triton.cdiv(rows, ROWS_ELEMS // dim), 1, 1)](x, scale, pos_t, aot.aligned(dy), dx, rows, seq)
             return dx, None
 
     def fn(x, position_ids=None):

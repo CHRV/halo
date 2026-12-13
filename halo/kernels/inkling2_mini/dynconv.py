@@ -110,8 +110,10 @@ def _kernels(channels, heads, k, arch=None):
         **cn,
     }
     return (
-        aot.compile_kernel(_dc_fwd, sig_f, const, arch=arch, num_warps=WARPS),
-        aot.compile_kernel(_dc_bwd, sig_b, const, arch=arch, num_warps=WARPS),
+        aot.compile_kernel(_dc_fwd, sig_f, const, arch=arch, num_warps=WARPS, divisible=("x", "st", "dyn", "y")),
+        aot.compile_kernel(
+            _dc_bwd, sig_b, const, arch=arch, num_warps=WARPS, divisible=("x", "st", "dyn", "dy", "dx", "ddyn")
+        ),
     )
 
 
@@ -119,8 +121,8 @@ def build(ref, ctx):
     module = ctx.case.module
     if module.static_weight.requires_grad or module.weight_proj.weight.requires_grad:
         raise ValueError("the kernel supports frozen taps only")
-    st = (
-        module.static_weight.detach().float().contiguous()
+    st = aot.aligned(
+        module.static_weight.detach().float()
     )  # [K, C], exact from bf16; Halo reads static_weight.float()
     wp = module.weight_proj.weight.detach()  # [NH * K, input]
     k, channels = st.shape
@@ -130,7 +132,7 @@ def build(ref, ctx):
     class _DynConv(torch.autograd.Function):
         @staticmethod
         def forward(c, x, dyn):
-            x = x.contiguous()
+            x = aot.aligned(x)
             rows, seq = x.numel() // channels, x.shape[1]
             y = torch.empty_like(x)
             fwd[(triton.cdiv(rows, BT), heads, 1)](x, st, dyn, y, rows, seq)
@@ -144,13 +146,13 @@ def build(ref, ctx):
             rows = x.numel() // channels
             dx = torch.empty_like(x)
             ddyn = torch.empty_like(dyn)
-            bwd[(triton.cdiv(rows, BT), heads, 1)](x, st, dyn, dy.contiguous(), dx, ddyn, rows, c.seq)
+            bwd[(triton.cdiv(rows, BT), heads, 1)](x, st, dyn, aot.aligned(dy), dx, ddyn, rows, c.seq)
             return dx, ddyn
 
     def fn(x, dynamic_input):
         if x.dtype != torch.bfloat16:
             raise ValueError("the kernel supports bf16 states only")
-        dyn = torch.nn.functional.linear(dynamic_input, wp).float().contiguous()  # [B, T, NH * K], as in Halo
+        dyn = aot.aligned(torch.nn.functional.linear(dynamic_input, wp).float())  # [B, T, NH * K], as in Halo
         return _DynConv.apply(x, dyn)
 
     return fn

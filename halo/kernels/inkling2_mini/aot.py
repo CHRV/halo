@@ -39,6 +39,12 @@ def compile_kernel(
     return triton.compile(src, target=target(arch), options={"num_warps": num_warps, "num_stages": num_stages})
 
 
+def aligned(x):
+    """x contiguous and 16-byte aligned, as a kernel compiled with ``divisible`` pointers assumes; copied otherwise."""
+    x = x.contiguous()
+    return x if x.data_ptr() % 16 == 0 else x.clone()
+
+
 def cache_files() -> int:
     root = os.environ.get("TRITON_CACHE_DIR", os.path.expanduser("~/.triton/cache"))
     return sum(len(f) for _, _, f in os.walk(root)) if os.path.isdir(root) else 0

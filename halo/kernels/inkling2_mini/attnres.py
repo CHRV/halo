@@ -194,6 +194,8 @@ def build(ref, ctx):
             return dblocks, dpartial
 
     def fn(block_states, partial_block_states):
-        return _AttnRes.apply(block_states, partial_block_states).unbind(-2)
+        out = _AttnRes.apply(block_states, partial_block_states)
+        # One query: a view, whose backward is a view too (unbind's backward concatenates).
+        return (out.squeeze(-2),) if nq == 1 else out.unbind(-2)
 
     return fn

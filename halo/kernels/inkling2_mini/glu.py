@@ -13,7 +13,7 @@ WARPS_FWD, WARPS_BWD = 4, 4
 
 
 @triton.jit
-def _tanh(x):
+def tanh(x):
     """fp32 tanh with a relative error of a few ulp everywhere (like torch.tanh): an odd series near 0, where 2 / (1 +
     exp(-2x)) - 1 cancels; the exponential formula on larger |x|, sign restored afterwards."""
     a = tl.abs(x)
@@ -33,7 +33,7 @@ def _glu_fwd(gu, out, n_rows, I: tl.constexpr, CG: tl.constexpr, CU: tl.constexp
     src = gu + r * (2 * I) + cols[None, :]
     g = tl.load(src, mask=mask, other=0.0).to(tl.float32)
     u = tl.load(src + I, mask=mask, other=0.0).to(tl.float32)
-    y = (CG * _tanh(g / CG)) * tl.sigmoid(g) * (CU * _tanh(u / CU))
+    y = (CG * tanh(g / CG)) * tl.sigmoid(g) * (CU * tanh(u / CU))
     tl.store(out + r * I + cols[None, :], y.to(tl.bfloat16), mask=mask)
 
 
@@ -57,7 +57,7 @@ def _glu_bwd(
     g = tl.load(src, mask=mask, other=0.0).to(tl.float32)
     u = tl.load(src + I, mask=mask, other=0.0).to(tl.float32)
     d = tl.load(dy + r * I + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-    tg, tu, s = _tanh(g / CG), _tanh(u / CU), tl.sigmoid(g)
+    tg, tu, s = tanh(g / CG), tanh(u / CU), tl.sigmoid(g)
     a, b = CG * tg, CU * tu
     dg = d * b * ((1.0 - tg * tg) * s + a * s * (1.0 - s))
     du = d * a * s * (1.0 - tu * tu)
@@ -97,8 +97,8 @@ def _kernels(ctx, arch=None):
         "BC": "constexpr",
     }
     return (
-        aot.compile_kernel(_glu_fwd, sig_f, const, arch=arch, num_warps=WARPS_FWD),
-        aot.compile_kernel(_glu_bwd, sig_b, const, arch=arch, num_warps=WARPS_BWD),
+        aot.compile_kernel(_glu_fwd, sig_f, const, arch=arch, num_warps=WARPS_FWD, divisible=("gu", "out")),
+        aot.compile_kernel(_glu_bwd, sig_b, const, arch=arch, num_warps=WARPS_BWD, divisible=("gu", "dy", "dgu")),
     )
 
 
@@ -114,7 +114,7 @@ def build(ref, ctx):
     class _GLU(torch.autograd.Function):
         @staticmethod
         def forward(c, gate_up):
-            gate_up = gate_up.contiguous()
+            gate_up = aot.aligned(gate_up)
             rows = gate_up.shape[0]
             out = torch.empty(rows, inter, dtype=torch.bfloat16, device=gate_up.device)
             fwd[grid(rows)](gate_up, out, rows)
@@ -126,7 +126,7 @@ def build(ref, ctx):
             (gate_up,) = c.saved_tensors
             rows = gate_up.shape[0]
             dgu = torch.empty_like(gate_up)
-            bwd[grid(rows)](gate_up, dy.contiguous(), dgu, rows)
+            bwd[grid(rows)](gate_up, aot.aligned(dy), dgu, rows)
             return dgu
 
     return _GLU.apply

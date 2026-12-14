@@ -164,7 +164,7 @@ optimization:
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
   dataset_reason: "It trains on the data of the recipe it derives from, UltraChat (examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml), which FineWeb's raw text cannot replace."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/_chrv_/status/2132370144852672941"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------

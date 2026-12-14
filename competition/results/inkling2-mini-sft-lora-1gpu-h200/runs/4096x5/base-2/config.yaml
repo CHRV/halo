@@ -36,7 +36,7 @@ seed: 42
 data_seed: 42
 save_strategy: "no"
 eval_strategy: "no"
-output_dir: /tmp/grid/reference/results/grid-20261213-155539/4096x5/base-2/output
+output_dir: /tmp/grid/reference/results/grid-20261214-025528/4096x5/base-2/output
 logging_steps: 1
 logging_first_step: true
 report_to: none

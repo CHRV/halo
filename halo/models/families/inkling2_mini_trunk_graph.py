@@ -2,6 +2,7 @@
 layers is checkpointed: a step at a shape seen before replays the graph captured for it instead of launching each
 kernel from the host. Any other call, or a capture that fails, runs the model's own forward."""
 
+import gc
 import logging
 import weakref
 
@@ -12,7 +13,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import MoeModelOut
 logger = logging.getLogger(__name__)
 
 # Above this many tokens per step the GPU work hides the host launches, and the graph's pool only costs memory.
-MAX_TOKENS = 4096
+MAX_TOKENS = 8192
 # Free device memory a capture needs: its warm-up runs the forward and backward beside the eager step's leftovers.
 MIN_FREE_BYTES = 18 * 2**30
 _REFUSED_FLAGS = ("output_hidden_states", "output_attentions", "output_router_logits", "use_cache")
@@ -49,7 +50,14 @@ class TrunkGraph:
 
     def remove(self) -> None:
         self.text.__dict__.pop("forward", None)
+        # The graph's private memory pool is released only when every tensor it holds is gone; the undos that follow
+        # dequantize the experts and need the device memory back.
         self._graphed = None
+        self._seen.clear()
+        self._key = None
+        self._in_flight = None
+        gc.collect()
+        torch.cuda.empty_cache()
 
     def _eligible(self, tensors: dict, static: dict) -> bool:
         embeds = tensors.get("inputs_embeds")

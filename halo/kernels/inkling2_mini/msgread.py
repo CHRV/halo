@@ -4,6 +4,7 @@ fp32 with no unbind."""
 
 import torch
 
+from halo.kernels.inkling2_mini import aot
 from halo.kernels.inkling2_mini import attnres as ar
 
 
@@ -25,19 +26,29 @@ def build(ref, ctx):
     class _Read(torch.autograd.Function):
         @staticmethod
         def forward(c, blocks, partial, q):
-            blocks, partial = blocks.contiguous(), partial.contiguous()
-            fwd, _ = kernels(blocks.shape[-2], partial.dtype)
+            blocks, partial = aot.aligned(blocks), aot.aligned(partial)
+            q = aot.aligned(q)
+            nb = blocks.shape[-2]
+            tokens = partial.numel() // hidden
             out = torch.empty(*partial.shape[:-1], nq, hidden, dtype=torch.float32, device=partial.device)
-            fwd[(partial.numel() // hidden, 1, 1)](blocks, partial, q, out)
-            c.save_for_backward(blocks, partial, q)
+            rstd_buf = torch.empty(tokens, nb + 1, dtype=torch.float32, device=partial.device)
+            s_buf = torch.empty(tokens, nb + 1, nq, dtype=torch.float32, device=partial.device)
+            w_buf = torch.empty(tokens, nb + 1, nq, dtype=torch.float32, device=partial.device)
+            if tokens:
+                fwd, _ = kernels(nb, partial.dtype)
+                rstd_buf, s_buf, w_buf = aot.aligned(rstd_buf), aot.aligned(s_buf), aot.aligned(w_buf)
+                fwd[(tokens, 1, 1)](blocks, partial, q, out, rstd_buf, s_buf, w_buf)
+            c.save_for_backward(blocks, partial, q, rstd_buf, s_buf, w_buf)
             return out
 
         @staticmethod
         def backward(c, dout):
-            blocks, partial, q = c.saved_tensors
-            _, bwd = kernels(blocks.shape[-2], partial.dtype)
+            blocks, partial, q, rstd_buf, s_buf, w_buf = c.saved_tensors
             dblocks, dpartial = torch.empty_like(blocks), torch.empty_like(partial)
-            bwd[(partial.numel() // hidden, 1, 1)](blocks, partial, q, dout.contiguous(), dblocks, dpartial)
+            tokens = partial.numel() // hidden
+            if tokens:
+                _, bwd = kernels(blocks.shape[-2], partial.dtype)
+                bwd[(tokens, 1, 1)](blocks, partial, q, aot.aligned(dout), dblocks, dpartial, rstd_buf, s_buf, w_buf)
             return dblocks, dpartial, None
 
     def fn(block_states, partial_block_states, loop_layer_idx):

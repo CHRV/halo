@@ -1,8 +1,8 @@
 """Inkling-2-Mini's Triton kernels, installed on a loaded model's leaf modules: the softcapped SwiGLU, the attention
-residuals, message gates, l2 clips, convolutions, LoRA linears, RMSNorms, router logits, padded head and one fused forward
-per attention module; behind HALO_INKLING2_MINI_QUANTIZED_EXPERTS, expert GEMMs that read the release's NVFP4/MXFP8
-experts instead of their bf16 copies. A call outside the case a kernel covers runs the module's own forward and warns
-once."""
+residuals, message gates, l2 clips, convolutions, LoRA linears, RMSNorms, router logits, MoE permutes, padded head
+and one fused forward per attention module; behind HALO_INKLING2_MINI_QUANTIZED_EXPERTS, expert GEMMs that read the
+release's NVFP4/MXFP8 experts instead of their bf16 copies. A call outside the case a kernel covers runs the module's
+own forward and warns once."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from halo.kernels.inkling2_mini import (
     l2clip,
     lora_bf16x3,
     lora_cublas,
+    moe_permute,
     msggate,
     msgread,
     quantized_experts,
@@ -44,6 +45,7 @@ from halo.kernels.inkling2_mini import (
     shortconv,
 )
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.log import warn_once
 from halo.models.families.inkling2 import layer_crossing_taps
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
@@ -311,6 +313,56 @@ def _install_router(module, undo) -> bool:
     return True
 
 
+def _install_moe_permute(module: nn.Module, config, undo: list[Undo], cache: dict) -> int:
+    """The ``moe_permute`` kernels on an ``EPInkling2*`` layer, in place of the reference permute/unpermute: the two
+    grouped-path methods of ``compute.py`` reproduced on the instance with them, ``counts`` from
+    ``_require_recv_counts`` at ``ep_size > 1`` exactly as there. The bundle is compiled once per
+    ``(hidden_size, top_k, dtype)`` in ``cache`` and shared by every layer; 0 when the layer is not covered."""
+    if not (
+        hasattr(type(module), "_compute_experts_grouped") and hasattr(type(module), "_sort_tokens_for_grouped_mm")
+    ):
+        return 0
+    top_k, hidden = getattr(module, "top_k", None), getattr(config, "hidden_size", None)
+    if not isinstance(top_k, int) or top_k <= 0 or not isinstance(hidden, int) or hidden <= 0:
+        _fall_back("moe_permute", f"top_k {top_k!r} or hidden_size {hidden!r}")
+        return 0
+    key = (hidden, top_k, torch.bfloat16)
+    kernels = cache.get(key)
+    if kernels is None:
+        try:
+            kernels = moe_permute.build_kernels(hidden, top_k, torch.bfloat16)
+        except ValueError as exc:
+            _fall_back("moe_permute", str(exc))
+            return 0
+        cache[key] = kernels
+
+    def sort_tokens_for_grouped_mm(tokens, experts, weights, *, recv_counts=None):
+        counts = module._require_recv_counts(recv_counts) if module.ep_size > 1 else None
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+            experts, weights, module.experts_per_rank, counts
+        )
+        sorted_tokens = moe_permute.moe_gather_permute(tokens, sorted_token_idx, inv_map, kernels)
+        return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
+
+    def compute_experts_grouped(tokens, experts, weights, output_dtype, *, recv_counts=None):
+        sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
+            module._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
+        )
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            expert_out = module._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+        return moe_permute.moe_weighted_unpermute(
+            expert_out.to(output_dtype).contiguous(),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            kernels,
+        )
+
+    _set_forward(module, "_sort_tokens_for_grouped_mm", sort_tokens_for_grouped_mm, undo)
+    _set_forward(module, "_compute_experts_grouped", compute_experts_grouped, undo)
+    return 1
+
+
 class _PaddedHead(torch.autograd.Function):
     """``y = x Wᵀ`` with W stored in a ``[Vp, H]`` buffer, Vp a multiple of 8 and rows past V zero, so the bf16 GEMM
     takes the sm90 kernels instead of the off-multiple path; the output is the ``[.., :V]`` view. W is frozen."""
@@ -408,21 +460,22 @@ def _install_head_loss(model: nn.Module, heads: dict, undo) -> int:
             if hidden.dtype != torch.bfloat16:
                 _fall_back("head_loss", f"a {hidden.dtype} hidden state")
                 return own(labels=labels, logits_to_keep=logits_to_keep, **kwargs)
-            loss, logits = head_loss.head_loss(
-                kernels, hidden, padded, vocab, labels, kwargs.get("num_items_in_batch")
+            loss, _logits, token_accuracy = head_loss.head_loss(
+                kernels, hidden, padded, vocab, labels, kwargs.get("num_items_in_batch"), skip_logits=True
             )
-            return _causal_lm_output(loss, logits, outputs)
+            return _causal_lm_output(loss, token_accuracy, outputs)
 
         _set_forward(module, "forward", forward, undo)
         installed += 1
     return installed
 
 
-def _causal_lm_output(loss, logits, outputs) -> Inkling2LoopCausalLMOutputWithPast:
-    """The output the model's own forward builds, from its loss, logits and the text model's outputs."""
-    return Inkling2LoopCausalLMOutputWithPast(
+def _causal_lm_output(loss, token_accuracy, outputs) -> Inkling2LoopCausalLMOutputWithPast:
+    """The output the model's own forward builds, from its loss and the text model's outputs: no logits (the head
+    loss path reads none) and the token accuracy attached for the trainer's metrics."""
+    out = Inkling2LoopCausalLMOutputWithPast(
         loss=loss,
-        logits=logits,
+        logits=None,
         cache=outputs.cache,
         hidden_states=outputs.hidden_states,
         attentions=outputs.attentions,
@@ -430,6 +483,8 @@ def _causal_lm_output(loss, logits, outputs) -> Inkling2LoopCausalLMOutputWithPa
         video_outputs=outputs.video_outputs,
         router_logits=outputs.router_logits,
     )
+    out.token_accuracy = token_accuracy
+    return out
 
 
 def _query_tail(projection, states, positions):
@@ -736,12 +791,15 @@ def apply_inkling2_mini_kernels(model: nn.Module) -> list[Undo]:
         raise ValueError("apply_inkling2_mini_kernels needs an Inkling-2-Mini model: no Inkling2LoopTextConfig found.")
     undo: list[Undo] = []
     counts: Counter = Counter()
+    moe_permute_cache: dict = {}
     for name, module in model.named_modules():
         cls = type(module).__name__
         try:
             if cls.startswith("EPInkling2") and hasattr(type(module), "_glu_combine_packed"):
                 _install_glu(module, config, undo)
                 counts["glu"] += 1
+            if cls.startswith("EPInkling2"):
+                counts["moe_permute"] += _install_moe_permute(module, config, undo, moe_permute_cache)
             if cls.startswith("EPInkling2") and hasattr(type(module), "_router_logits"):
                 counts["router"] += _install_router(module, undo)
             elif cls == "Inkling2LoopRMSNorm" and getattr(module, "native_rms_casting_mode", None) == "gemma":

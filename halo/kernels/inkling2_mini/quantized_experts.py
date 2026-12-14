@@ -28,8 +28,11 @@ from quack.tile_scheduler import (
 from quack.varlen_utils import VarlenArguments, VarlenManager
 
 TILE_M = 128
-# Mean rows per expert above which the wider token tile wins (measured on H100: 128 up to 2k tokens, 256 from 4k).
+# Mean rows per expert above which the wide token tile wins (measured on H100, bit-identical): at or below
+# 160 rows/expert tile_n=128 beats 192 by 16-19%; above it tile_n=192 beats 128 and 256 by 3-11%.
 WIDE_TILE_MEAN_ROWS = 160
+TILE_N_NARROW = 128
+TILE_N_WIDE = 192
 
 
 class Nvfp4Transposed(FM.DecodeFormat):
@@ -339,7 +342,7 @@ def grouped_w4_gemm(x: torch.Tensor, cu: torch.Tensor, op: PackedOperand) -> tor
     m_a, m_s = op.kernel_views()
     out = torch.empty(x.shape[0], op.out_features, dtype=torch.bfloat16, device=x.device)
     experts = op.blob.shape[0]
-    tile_n = 256 if x.shape[0] > WIDE_TILE_MEAN_ROWS * experts else 128
+    tile_n = TILE_N_WIDE if x.shape[0] > WIDE_TILE_MEAN_ROWS * experts else TILE_N_NARROW
     fn, sms = _kernel(op, m_a, m_s, x, out.t(), cu, tile_n)
     fn(
         TransformAOperand(m_a, m_s),

@@ -80,16 +80,24 @@ def _fwd(
         lo = tl.maximum(m0 - WIN, 0)
     else:
         lo = 0
-    for n0 in tl.range(lo, m0 + BM, BN):
+    # WIN <= E (supports) gives blk - E <= lo for a window, so near == lo there and the loop below is empty.
+    near = tl.maximum(lo, blk - E)
+    for n0 in tl.range(lo, near, BN):  # pre-band (full attention only): no bias load, no causal edge tile
         k = k_desc.load([n0, 0])
         s = tl.dot(q, k.T) * qk_scale
-        if WIN > 0:
-            s += s_desc.load([m0, n0 - blk + E]).to(tl.float32) * 1.4426950408889634
-        else:
-            # TMA column clamped to 0 and the tile zeroed by 0/1 before the band (d >= E):
-            # a negative TMA coordinate crashes the hardware
-            on = (n0 >= blk - E).to(tl.float32)
-            s += s_desc.load([m0, tl.maximum(n0 - blk + E, 0)]).to(tl.float32) * (1.4426950408889634 * on)
+        # n0 + BN <= near <= blk - E < m0 here, so s is never masked and m_new is never -inf: no m_safe needed.
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        p = tl.math.exp2(s - m_new[:, None])
+        alpha = tl.math.exp2(m_i - m_new)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        v = v_desc.load([n0, 0])
+        acc = tl.dot(p.to(tl.bfloat16), v, acc * alpha[:, None])
+        m_i = m_new
+    for n0 in tl.range(near, m0 + BM, BN):  # near: every tile has a bias tile
+        k = k_desc.load([n0, 0])
+        s = tl.dot(q, k.T) * qk_scale
+        # n0 >= near >= blk - E, so the TMA column n0 - blk + E is never negative.
+        s += s_desc.load([m0, n0 - blk + E]).to(tl.float32) * 1.4426950408889634
         edge = n0 + BN > m0
         if WIN > 0:
             edge = edge | (n0 < m0 + BM - WIN)
@@ -404,7 +412,7 @@ _STRIDES = ("SQB", "SQH", "SQT", "SKB", "SKH", "SKT")
 
 def _compile(fn, which, heads, kv_heads, dim, extent, window, tile, arch):
     sig = {n: ("*fp32" if n in _FP32 else "*bf16") for n in _SIG[which]}
-    sig.update({"T": "i32", **{s: "i32" for s in _STRIDES}, "sm_scale": "fp32"})
+    sig.update({"T": "i32", **dict.fromkeys(_STRIDES, "i32"), "sm_scale": "fp32"})
     const = {
         "H": heads,
         "KVH": kv_heads,
@@ -415,7 +423,7 @@ def _compile(fn, which, heads, kv_heads, dim, extent, window, tile, arch):
         "BN": tile["BN"],
         "WS": extent + SHEAR,
     }
-    sig.update({k: "constexpr" for k in const})
+    sig.update(dict.fromkeys(const, "constexpr"))
     return aot.compile_kernel(
         fn,
         sig,
@@ -432,7 +440,7 @@ def _prep_kernel(heads, dim, arch):
     sig = {n: ("*fp32" if n in _FP32 or n == "O" else "*bf16") for n in names}
     sig.update({"T": "i32", "SQB": "i32", "SQH": "i32", "SQT": "i32"})
     const = {"H": heads, "D": dim, "BM": PREP["BM"]}
-    sig.update({k: "constexpr" for k in const})
+    sig.update(dict.fromkeys(const, "constexpr"))
     return aot.compile_kernel(
         _bwd_prep,
         sig,

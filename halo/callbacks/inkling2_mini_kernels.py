@@ -18,12 +18,12 @@ from halo.models.introspection.unwrapping import base_transformers_model
 logger = logging.getLogger(__name__)
 
 # Share of the device the planned step may fill, and what is kept back for allocator fragmentation.
-_MEMORY_FRACTION = 0.88
+_MEMORY_FRACTION = 0.94
 _HEADROOM_BYTES = 2 * 2**30
 # First guess of the activations one unchecked decoder-layer call keeps per token; the second plan uses the peak the
 # first one's unchecked layers added, by this factor.
 _SAVED_BYTES_PER_TOKEN_CALL = 480 * 2**10
-_MEASURED_COST_MARGIN = 1.1
+_MEASURED_COST_MARGIN = 1.04
 
 
 class Inkling2MiniKernelsCallback(TrainerCallback):
@@ -38,6 +38,9 @@ class Inkling2MiniKernelsCallback(TrainerCallback):
         self._plans = 0
         self._peak = 0
         self._unchecked_calls = 0
+        self._unchecked_passes: dict[int, int] = {}
+        self._pass_hooks: dict = {}
+        self._pass_index: dict[int, int] = {}
         self._graph = None
         self._backbone = None
 
@@ -63,8 +66,11 @@ class Inkling2MiniKernelsCallback(TrainerCallback):
             self._tokens = max(self._tokens, hidden.numel() // hidden.shape[-1])
 
     def on_step_begin(self, args, state, control, **kwargs):
-        if self._layers is not None and self._plans < 2:
-            torch.cuda.reset_peak_memory_stats(torch.cuda.current_device())
+        if self._layers is not None:
+            for index in self._pass_index:
+                self._pass_index[index] = 0
+            if self._plans < 2:
+                torch.cuda.reset_peak_memory_stats(torch.cuda.current_device())
 
     def on_step_end(self, args, state, control, **kwargs):
         """Plans twice: after step 1 from a first guess of each call's cost, after step 2 from the peak it added."""
@@ -89,24 +95,67 @@ class Inkling2MiniKernelsCallback(TrainerCallback):
             self._hook.remove()
             self._install_graph()
 
-    def _uncheck(self, per_call: float, budget: float) -> None:
+    def _calls(self, index: int) -> int:
         start, end, passes = self._loop
-        order = [i for i in range(len(self._layers)) if not start <= i < end] + list(range(start, end))
-        self._unchecked_calls = 0
-        for index in order:
-            layer = self._layers[index]
-            if not layer.gradient_checkpointing:
-                continue
-            calls = passes if start <= index < end else 1
-            if per_call * calls <= budget:
-                layer.gradient_checkpointing = False
-                self._unchecked_calls += calls
-                budget -= per_call * calls
+        return passes if start <= index < end else 1
+
+    def _apply_unchecked_passes(self, index: int) -> None:
+        layer = self._layers[index]
+        unchecked = self._unchecked_passes.get(index, 0)
+        if unchecked >= self._calls(index):
+            hook = self._pass_hooks.pop(index, None)
+            if hook is not None:
+                hook.remove()
+            self._pass_index.pop(index, None)
+            layer.gradient_checkpointing = False
+        elif unchecked and index not in self._pass_hooks:
+            self._pass_hooks[index] = layer.register_forward_pre_hook(
+                lambda module, _args, _index=index: self._before_pass(_index, module)
+            )
+            layer.gradient_checkpointing = True
+
+    def _before_pass(self, index: int, module) -> None:
+        # A module pre-hook fires once at the outer call: a checkpointed pass recomputes in backward by calling the
+        # layer function directly, never through __call__, so this counter advances only on the forward passes.
+        if not torch.is_grad_enabled():
+            return
+        calls = self._calls(index)
+        pass_idx = self._pass_index.get(index, 0) % calls
+        module.gradient_checkpointing = pass_idx >= self._unchecked_passes.get(index, 0)
+        self._pass_index[index] = (pass_idx + 1) % calls
+
+    def _uncheck(self, per_call: float, budget: float) -> None:
+        start, end, _passes = self._loop
+
+        def rank(index: int) -> tuple[int, int]:
+            full = not getattr(getattr(self._layers[index], "self_attn", None), "sliding_window", None)
+            return (0 if full else 2) + int(start <= index < end), index
+
+        def allocate(amount: float) -> tuple[int, float]:
+            added_calls = 0
+            for index in sorted(range(len(self._layers)), key=rank):
+                calls = self._calls(index)
+                unchecked = self._unchecked_passes.get(index, 0)
+                if unchecked >= calls:
+                    continue
+                added = min(calls - unchecked, max(0, int(amount // per_call)))
+                if not added:
+                    continue
+                self._unchecked_passes[index] = unchecked + added
+                added_calls += added
+                amount -= per_call * added
+                self._apply_unchecked_passes(index)
+            return added_calls, amount
+
+        self._unchecked_calls, _ = allocate(budget)
+        total_calls = sum(self._calls(i) for i in range(len(self._layers)))
         logger.info(
-            "Inkling-2-Mini: %d of %d decoder layers run unchecked from step %d (%d tokens per step, %.0f KiB per "
-            "token and layer call)",
-            sum(not layer.gradient_checkpointing for layer in self._layers),
+            "Inkling-2-Mini: %d of %d decoder layers (%d of %d calls) run unchecked from step %d (%d tokens per step, "
+            "%.0f KiB per token and layer call)",
+            sum(self._unchecked_passes.get(i, 0) >= self._calls(i) for i in range(len(self._layers))),
             len(self._layers),
+            sum(self._unchecked_passes.values()),
+            total_calls,
             self._plans + 1,
             self._tokens,
             per_call / self._tokens / 2**10,
@@ -124,6 +173,10 @@ class Inkling2MiniKernelsCallback(TrainerCallback):
         if self._graph is not None:
             self._graph.remove()
             self._graph = None
+        for hook in self._pass_hooks.values():
+            hook.remove()
+        self._pass_hooks.clear()
+        self._pass_index.clear()
         if self._layers is not None:
             for layer in self._layers:
                 layer.gradient_checkpointing = True

@@ -1,8 +1,8 @@
 """Inkling-2-Mini message gate ((1 - forget) * h + message_gate * m, Halo patch _message_gate_forward) on Inductor's
-plan: projections on cuBLAS, the rest fused in Triton. Forward: a per-row kernel (both norms, cat, bf16), down GEMM
-2H->R, ONE GEMM R->2H on [Wf ; Wg], a 2D kernel for tanh + combination. Backward: a 2D kernel (gate gradients, [dpf
-| dpg] bf16), ONE GEMM [dpf | dpg] @ [Wf ; Wg] (the sum over both gates happens in the reduction), GEMM dz @ Wd, a
-per-row kernel (both norm backwards and direct terms). Kept: p (bf16), rstd; m read by its row stride (not copied)."""
+plan: projections on cuBLAS, the rest fused in Triton. Forward: a per-row kernel (norms, cat, bf16), down GEMM 2H->R,
+ONE GEMM R->2H on [Wf ; Wg], a 2D kernel for tanh + combination. Backward: a 2D kernel (gate gradients, [dpf | dpg]
+bf16), ONE GEMM [dpf | dpg] @ [Wf ; Wg] (both gates summed in the reduction), GEMM dz @ Wd, a per-row kernel (norm
+backwards and direct terms). Kept: z (bf16, rank R), rstd; m read by its row stride (not copied)."""
 
 import torch
 import triton
@@ -87,7 +87,7 @@ def _kernels(cfg, arch=None):
     eps = float(cfg.rms_norm_eps)
 
     def compile_(fn, sig, const, warps):
-        return aot.compile_kernel(fn, {**sig, **{k: "constexpr" for k in const}}, const, arch=arch, num_warps=warps)
+        return aot.compile_kernel(fn, {**sig, **dict.fromkeys(const, "constexpr")}, const, arch=arch, num_warps=warps)
 
     f32, b16 = "*fp32", "*bf16"
     return (
@@ -143,18 +143,20 @@ def build(ref, ctx):
             cat = torch.empty(rows, 2 * hidden, dtype=torch.bfloat16, device=h.device)
             rstd = torch.empty(rows, 2, dtype=torch.float32, device=h.device)
             k_norm[(rows, 1, 1)](h, m, cat, rstd, m.stride(0))
-            p = torch.mm(torch.mm(cat, wd.t()), wfg.t())  # [rows, 2H] bf16: forget | message, before tanh
+            z = torch.mm(cat, wd.t())  # [rows, R] bf16
+            p = torch.mm(z, wfg.t())  # [rows, 2H] bf16: forget | message, before tanh
             out = torch.empty_like(h)
             k_comb[(triton.cdiv(rows, BR), hidden // BC, 1)](h, m, p, out, rows, m.stride(0))
-            c.save_for_backward(h, m, p, rstd)
+            c.save_for_backward(h, m, z, rstd)
             c.m_shape = m_shape
             return out
 
         @staticmethod
         def backward(c, dout):
-            h, m, p, rstd = c.saved_tensors
+            h, m, z, rstd = c.saved_tensors
             dout = dout.contiguous()
             rows = h.numel() // hidden
+            p = torch.mm(z, wfg.t())
             dp = torch.empty_like(p)
             k_gbwd[(triton.cdiv(rows, BR), hidden // BC, 1)](h, m, p, dout, dp, rows, m.stride(0))
             dcat = torch.mm(torch.mm(dp, wfg), wd)  # dz = dp @ [Wf ; Wg], then dz @ Wd: [rows, 2H] bf16
